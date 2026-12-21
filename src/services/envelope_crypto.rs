@@ -9,6 +9,11 @@ pub enum CryptoError {
     Deserialization(String),
     Encoding(String),
     InvalidEnvelope(String),
+    /// Authenticated decryption failed: wrong key, tampered ciphertext,
+    /// nonce or wrapped key, or AAD that does not match what was encrypted.
+    Decryption(String),
+    /// Encryption or key generation failed inside the service.
+    Internal(String),
 }
 
 impl std::fmt::Display for CryptoError {
@@ -18,6 +23,8 @@ impl std::fmt::Display for CryptoError {
             CryptoError::Deserialization(msg) => write!(f, "deserialization failed: {msg}"),
             CryptoError::Encoding(msg) => write!(f, "encoding failed: {msg}"),
             CryptoError::InvalidEnvelope(msg) => write!(f, "invalid envelope: {msg}"),
+            CryptoError::Decryption(msg) => write!(f, "decryption failed: {msg}"),
+            CryptoError::Internal(msg) => write!(f, "internal crypto error: {msg}"),
         }
     }
 }

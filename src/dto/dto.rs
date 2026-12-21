@@ -11,6 +11,8 @@ pub enum AeadAlgorithm {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum KeyWrapAlogithm {
     GcpKmsAesKeyWrap,
+    /// DEK wrapped with AES-256-GCM under a key held in process memory (POC only).
+    LocalAes256Gcm,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
