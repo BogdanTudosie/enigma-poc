@@ -172,5 +172,72 @@ async fn decrypt_handles_tampered_envelope() {
     assert_eq!(body["items"][0]["value"]["plaintext"], json!("Hello Rust"));
     assert!(body["items"][0]["error"].is_null());
     assert!(body["items"][1]["value"].is_null());
-    assert_eq!(body["items"][1]["error"]["code"], json!("INVALID_ENVELOPE"));
+    assert_eq!(body["items"][1]["error"]["code"], json!("CRYPTO_FAILURE"));
+}
+
+async fn encrypt_via_http(router: &Router) -> serde_json::Value {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/encrypt")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "plaintext": { "card": "4111-1111" },
+                "aad": {
+                    "tenant_id": "tenant1",
+                    "purpose": "payments",
+                    "resource_id": "resource1"
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn encrypt_does_not_leak_plaintext() {
+    let router = app();
+    let envelope = encrypt_via_http(&router).await;
+    assert!(!envelope.to_string().contains("4111-1111"));
+}
+
+#[tokio::test]
+async fn decrypt_rejects_swapped_tenant() {
+    let router = app();
+    let mut envelope = encrypt_via_http(&router).await;
+    envelope["aad"]["tenant_id"] = json!("tenant2");
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/decrypt")
+        .header("content-type", "application/json")
+        .body(Body::from(envelope.to_string()))
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&body).contains("4111-1111"));
+}
+
+#[tokio::test]
+async fn envelope_from_another_instance_is_rejected() {
+    let envelope = encrypt_via_http(&app()).await;
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/decrypt")
+        .header("content-type", "application/json")
+        .body(Body::from(envelope.to_string()))
+        .unwrap();
+    // A fresh app has its own random key-encryption key.
+    let response = app().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }

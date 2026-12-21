@@ -144,6 +144,13 @@ impl From<CryptoError> for AppError {
             CryptoError::Serialization(msg)
             | CryptoError::Deserialization(msg)
             | CryptoError::Encoding(msg) => AppError::new(StatusCode::BAD_REQUEST, msg),
+            // Deliberately vague: do not tell the caller which check failed.
+            CryptoError::Decryption(_) => {
+                AppError::new(StatusCode::BAD_REQUEST, "envelope could not be decrypted")
+            }
+            CryptoError::Internal(_) => {
+                AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal encryption error")
+            }
         }
     }
 }
@@ -173,8 +180,12 @@ impl From<CryptoError> for DecryptErrorDto {
                 message: msg,
             },
             CryptoError::Encoding(msg) => DecryptErrorDto {
-                code: DecryptErrorCode::CryptoFailure,
+                code: DecryptErrorCode::InvalidEnvelope,
                 message: msg,
+            },
+            CryptoError::Decryption(_) | CryptoError::Internal(_) => DecryptErrorDto {
+                code: DecryptErrorCode::CryptoFailure,
+                message: "envelope could not be decrypted".into(),
             },
         }
     }
