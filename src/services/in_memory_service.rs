@@ -144,6 +144,87 @@ impl<K: KeyService> InMemoryCryptoService<K> {
         result.map_err(|_| CryptoError::Decryption("authentication failed".into()))
     }
 
+    /// Moves `envelope` onto the current version of `target_key` (or of the
+    /// key it is already under, when `None`), e.g. after a rotation.
+    ///
+    /// The DEK is unwrapped with the old key version and wrapped under the new
+    /// one. Because the key id and version are bound into the payload's AAD,
+    /// the payload is authenticated with the old context and resealed with the
+    /// same DEK under the new context and a fresh nonce. The plaintext is never
+    /// deserialized, and an envelope that fails authentication is not rewrapped.
+    pub fn rewrap(&self, envelope: Envelope, target_key: Option<&str>) -> Result<Envelope, CryptoError> {
+        Self::check_version(&envelope)?;
+
+        let old_nonce = Self::decode_nonce(&envelope)?;
+        let ciphertext = Self::decode_b64("ciphertext_b64", &envelope.ciphertext_b64)?;
+        let old_wrapped = Self::wrapped_dek(&envelope)?;
+
+        let dek = self.keys.unwrap_dek(&old_wrapped)?;
+        let old_bound = Self::bound_context(
+            envelope.version,
+            &envelope.aead_algorithm,
+            &envelope.kms_keys,
+            envelope.kms_key_version,
+            &envelope.aad,
+        )?;
+        let plaintext_bytes = Zeroizing::new(Self::open(
+            &envelope.aead_algorithm,
+            &dek,
+            &old_nonce,
+            &ciphertext,
+            &old_bound,
+        )?);
+
+        let target_key = target_key.unwrap_or(&envelope.kms_keys);
+        let wrapped = self.keys.wrap_dek(target_key, &dek)?;
+        let nonce = Self::random_bytes::<NONCE_LEN>()?;
+        let bound = Self::bound_context(
+            ENVELOPE_VERSION,
+            &envelope.aead_algorithm,
+            &wrapped.key_id,
+            wrapped.key_version,
+            &envelope.aad,
+        )?;
+        let ciphertext = Self::seal(&envelope.aead_algorithm, &dek, &nonce, &plaintext_bytes, &bound)?;
+
+        Ok(Envelope {
+            version: ENVELOPE_VERSION,
+            aead_algorithm: envelope.aead_algorithm,
+            kms_keys: wrapped.key_id,
+            kms_key_version: wrapped.key_version,
+            key_wrap_algorithm: wrapped.algorithm,
+            nonce_b64: STANDARD.encode(nonce),
+            ciphertext_b64: STANDARD.encode(ciphertext),
+            wrapped_dek_b64: STANDARD.encode(wrapped.ciphertext),
+            aad: envelope.aad,
+        })
+    }
+
+    fn check_version(envelope: &Envelope) -> Result<(), CryptoError> {
+        if envelope.version != ENVELOPE_VERSION {
+            return Err(CryptoError::InvalidEnvelope(format!(
+                "unsupported envelope version: {}",
+                envelope.version
+            )));
+        }
+        Ok(())
+    }
+
+    fn decode_nonce(envelope: &Envelope) -> Result<[u8; NONCE_LEN], CryptoError> {
+        Self::decode_b64("nonce_b64", &envelope.nonce_b64)?
+            .try_into()
+            .map_err(|_| CryptoError::InvalidEnvelope(format!("nonce must be {NONCE_LEN} bytes")))
+    }
+
+    fn wrapped_dek(envelope: &Envelope) -> Result<WrappedDek, CryptoError> {
+        Ok(WrappedDek {
+            key_id: envelope.kms_keys.clone(),
+            key_version: envelope.kms_key_version,
+            algorithm: envelope.key_wrap_algorithm.clone(),
+            ciphertext: Self::decode_b64("wrapped_dek_b64", &envelope.wrapped_dek_b64)?,
+        })
+    }
+
     fn decode_b64(field: &str, value: &str) -> Result<Vec<u8>, CryptoError> {
         STANDARD
             .decode(value.as_bytes())
@@ -194,23 +275,11 @@ impl<K: KeyService> EnvelopeCrypto for InMemoryCryptoService<K> {
         &self,
         envelope: Envelope,
     ) -> Result<DecryptResponse<T>, CryptoError> {
-        if envelope.version != ENVELOPE_VERSION {
-            return Err(CryptoError::InvalidEnvelope(format!(
-                "unsupported envelope version: {}",
-                envelope.version
-            )));
-        }
+        Self::check_version(&envelope)?;
 
-        let nonce: [u8; NONCE_LEN] = Self::decode_b64("nonce_b64", &envelope.nonce_b64)?
-            .try_into()
-            .map_err(|_| CryptoError::InvalidEnvelope(format!("nonce must be {NONCE_LEN} bytes")))?;
+        let nonce = Self::decode_nonce(&envelope)?;
         let ciphertext = Self::decode_b64("ciphertext_b64", &envelope.ciphertext_b64)?;
-        let wrapped = WrappedDek {
-            key_id: envelope.kms_keys.clone(),
-            key_version: envelope.kms_key_version,
-            algorithm: envelope.key_wrap_algorithm.clone(),
-            ciphertext: Self::decode_b64("wrapped_dek_b64", &envelope.wrapped_dek_b64)?,
-        };
+        let wrapped = Self::wrapped_dek(&envelope)?;
 
         let dek = self.keys.unwrap_dek(&wrapped)?;
         let bound = Self::bound_context(
@@ -523,6 +592,56 @@ mod tests {
         let new: DecryptResponse<DummyPayload> = service.decrypt(after).expect("decrypt v2");
         assert_eq!(old.plaintext.value, "before");
         assert_eq!(new.plaintext.value, "after");
+    }
+
+    #[test]
+    fn rewrap_moves_envelope_to_current_key_version() {
+        let keys = Arc::new(InMemoryKeyService::new());
+        let service = InMemoryCryptoService::with_key_service(Arc::clone(&keys));
+        let old = service.encrypt(request_for("rotate-me")).expect("envelope v1");
+        keys.rotate_key(DEFAULT_KEY_ID).expect("rotate");
+
+        let new = service.rewrap(old.clone(), None).expect("rewrap");
+        assert_eq!(new.kms_keys, DEFAULT_KEY_ID);
+        assert_eq!(new.kms_key_version, 2);
+        assert_ne!(new.nonce_b64, old.nonce_b64);
+        assert_ne!(new.wrapped_dek_b64, old.wrapped_dek_b64);
+
+        let response: DecryptResponse<DummyPayload> = service.decrypt(new).expect("decrypt");
+        assert_eq!(response.plaintext.value, "rotate-me");
+    }
+
+    #[test]
+    fn rewrap_moves_envelope_to_another_key() {
+        let keys = Arc::new(InMemoryKeyService::new());
+        keys.create_key("tenant-key").expect("create key");
+        let service = InMemoryCryptoService::with_key_service(keys);
+        let mut request = request_for("move-me");
+        request.aead_algorithm = Some(AeadAlgorithm::ChaCha20Poly1305);
+        let old = service.encrypt(request).expect("envelope");
+
+        let new = service.rewrap(old, Some("tenant-key")).expect("rewrap");
+        assert_eq!(new.kms_keys, "tenant-key");
+        assert_eq!(new.kms_key_version, 1);
+        assert_eq!(new.aead_algorithm, AeadAlgorithm::ChaCha20Poly1305);
+
+        let response: DecryptResponse<DummyPayload> = service.decrypt(new).expect("decrypt");
+        assert_eq!(response.plaintext.value, "move-me");
+    }
+
+    #[test]
+    fn rewrap_rejects_tampered_envelope() {
+        let service = InMemoryCryptoService::new();
+        let mut envelope = service.encrypt(request_for("x")).expect("envelope");
+        envelope.aad.tenant_id = "other-tenant".into();
+        assert!(matches!(service.rewrap(envelope, None), Err(CryptoError::Decryption(_))));
+    }
+
+    #[test]
+    fn rewrap_to_unknown_key_is_kms_error() {
+        let service = InMemoryCryptoService::new();
+        let envelope = service.encrypt(request_for("x")).expect("envelope");
+        assert!(matches!(service.rewrap(envelope, Some("missing")), Err(CryptoError::Kms(_))));
     }
 
     #[test]

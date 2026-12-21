@@ -41,6 +41,16 @@ pub trait KeyService: Send + Sync {
 
     /// Unwraps a DEK with the exact key id and version it was wrapped under.
     fn unwrap_dek(&self, wrapped: &WrappedDek) -> Result<Zeroizing<[u8; DEK_LEN]>, CryptoError>;
+
+    /// Unwraps `wrapped` with the key version it was wrapped under and wraps
+    /// the same DEK under the current version of `target_key_id`.
+    ///
+    /// Use it to move DEKs off an old key version after rotation, or onto
+    /// another key. The DEK itself does not change.
+    fn rewrap_dek(&self, wrapped: &WrappedDek, target_key_id: &str) -> Result<WrappedDek, CryptoError> {
+        let dek = self.unwrap_dek(wrapped)?;
+        self.wrap_dek(target_key_id, &dek)
+    }
 }
 
 /// All versions of one key. Version `n` is stored at index `n - 1`;
@@ -322,6 +332,46 @@ mod tests {
         assert!(matches!(keys.unwrap_dek(&wrapped), Err(CryptoError::Kms(_))));
         wrapped.key_version = 0;
         assert!(matches!(keys.unwrap_dek(&wrapped), Err(CryptoError::Kms(_))));
+    }
+
+    #[test]
+    fn rewrap_moves_dek_to_current_version() {
+        let keys = InMemoryKeyService::new();
+        let old = keys.wrap_dek(DEFAULT_KEY_ID, &DEK).expect("wrap v1");
+        keys.rotate_key(DEFAULT_KEY_ID).expect("rotate");
+
+        let new = keys.rewrap_dek(&old, DEFAULT_KEY_ID).expect("rewrap");
+        assert_eq!(new.key_id, DEFAULT_KEY_ID);
+        assert_eq!(new.key_version, 2);
+        assert_ne!(new.ciphertext, old.ciphertext);
+        assert_eq!(*keys.unwrap_dek(&new).expect("unwrap"), DEK);
+    }
+
+    #[test]
+    fn rewrap_moves_dek_to_another_key() {
+        let keys = InMemoryKeyService::new();
+        keys.create_key("tenant-b").expect("create");
+        let old = keys.wrap_dek(DEFAULT_KEY_ID, &DEK).expect("wrap");
+
+        let new = keys.rewrap_dek(&old, "tenant-b").expect("rewrap");
+        assert_eq!(new.key_id, "tenant-b");
+        assert_eq!(new.key_version, 1);
+        assert_eq!(*keys.unwrap_dek(&new).expect("unwrap"), DEK);
+    }
+
+    #[test]
+    fn rewrap_rejects_tampered_or_unknown_input() {
+        let keys = InMemoryKeyService::new();
+        let mut tampered = keys.wrap_dek(DEFAULT_KEY_ID, &DEK).expect("wrap");
+        let last = tampered.ciphertext.len() - 1;
+        tampered.ciphertext[last] ^= 0x01;
+        assert!(matches!(
+            keys.rewrap_dek(&tampered, DEFAULT_KEY_ID),
+            Err(CryptoError::Decryption(_))
+        ));
+
+        let wrapped = keys.wrap_dek(DEFAULT_KEY_ID, &DEK).expect("wrap");
+        assert!(matches!(keys.rewrap_dek(&wrapped, "missing"), Err(CryptoError::Kms(_))));
     }
 
     #[test]
