@@ -147,11 +147,17 @@ impl<K: KeyService> InMemoryCryptoService<K> {
     /// Moves `envelope` onto the current version of `target_key` (or of the
     /// key it is already under, when `None`), e.g. after a rotation.
     ///
-    /// The DEK is unwrapped with the old key version and wrapped under the new
-    /// one. Because the key id and version are bound into the payload's AAD,
-    /// the payload is authenticated with the old context and resealed with the
-    /// same DEK under the new context and a fresh nonce. The plaintext is never
-    /// deserialized, and an envelope that fails authentication is not rewrapped.
+    /// The payload is opened with the DEK unwrapped from the old key version.
+    /// Because the key id and version are bound into the payload's AAD, it is
+    /// then resealed under the new context with a fresh nonce:
+    ///
+    /// - on the same key (rotation), the same DEK is wrapped under the current
+    ///   version, as a KMS rewrap would do;
+    /// - on another key, a fresh DEK is generated, so whoever holds the old key
+    ///   and the old wrapped DEK cannot decrypt the new envelope.
+    ///
+    /// The plaintext is never deserialized, and an envelope that fails
+    /// authentication is not rewrapped.
     pub fn rewrap(&self, envelope: Envelope, target_key: Option<&str>) -> Result<Envelope, CryptoError> {
         Self::check_version(&envelope)?;
 
@@ -176,6 +182,11 @@ impl<K: KeyService> InMemoryCryptoService<K> {
         )?);
 
         let target_key = target_key.unwrap_or(&envelope.kms_keys);
+        let dek = if target_key == envelope.kms_keys {
+            dek
+        } else {
+            Zeroizing::new(Self::random_bytes::<DEK_LEN>()?)
+        };
         let wrapped = self.keys.wrap_dek(target_key, &dek)?;
         let nonce = Self::random_bytes::<NONCE_LEN>()?;
         let bound = Self::bound_context(
@@ -635,6 +646,106 @@ mod tests {
         let mut envelope = service.encrypt(request_for("x")).expect("envelope");
         envelope.aad.tenant_id = "other-tenant".into();
         assert!(matches!(service.rewrap(envelope, None), Err(CryptoError::Decryption(_))));
+    }
+
+    fn unwrap_envelope_dek(keys: &InMemoryKeyService, envelope: &Envelope) -> [u8; DEK_LEN] {
+        let wrapped = InMemoryCryptoService::<InMemoryKeyService>::wrapped_dek(envelope).expect("wrapped dek");
+        *keys.unwrap_dek(&wrapped).expect("unwrap")
+    }
+
+    #[test]
+    fn rewrap_on_rotation_keeps_the_dek() {
+        let keys = Arc::new(InMemoryKeyService::new());
+        let service = InMemoryCryptoService::with_key_service(Arc::clone(&keys));
+        let old = service.encrypt(request_for("x")).expect("envelope");
+        keys.rotate_key(DEFAULT_KEY_ID).expect("rotate");
+
+        let new = service.rewrap(old.clone(), None).expect("rewrap");
+        assert_eq!(unwrap_envelope_dek(&keys, &old), unwrap_envelope_dek(&keys, &new));
+    }
+
+    #[test]
+    fn rewrap_to_another_key_uses_a_fresh_dek() {
+        let keys = Arc::new(InMemoryKeyService::new());
+        keys.create_key("tenant-key").expect("create key");
+        let service = InMemoryCryptoService::with_key_service(Arc::clone(&keys));
+        let old = service.encrypt(request_for("x")).expect("envelope");
+
+        let new = service.rewrap(old.clone(), Some("tenant-key")).expect("rewrap");
+        let old_dek = unwrap_envelope_dek(&keys, &old);
+        assert_ne!(old_dek, unwrap_envelope_dek(&keys, &new));
+
+        // The old DEK must not open the new payload.
+        let mut forged = new.clone();
+        forged.wrapped_dek_b64 = STANDARD.encode(
+            keys.wrap_dek("tenant-key", &old_dek).expect("wrap").ciphertext,
+        );
+        assert_decryption_fails(&service, forged);
+    }
+
+    #[test]
+    fn rewrap_naming_the_current_key_counts_as_rotation() {
+        let keys = Arc::new(InMemoryKeyService::new());
+        let service = InMemoryCryptoService::with_key_service(Arc::clone(&keys));
+        let old = service.encrypt(request_for("x")).expect("envelope");
+
+        let new = service.rewrap(old.clone(), Some(DEFAULT_KEY_ID)).expect("rewrap");
+        assert_eq!(unwrap_envelope_dek(&keys, &old), unwrap_envelope_dek(&keys, &new));
+    }
+
+    #[test]
+    fn rewrap_on_current_version_reseals_with_a_new_nonce() {
+        let service = InMemoryCryptoService::new();
+        let old = service.encrypt(request_for("same-version")).expect("envelope");
+
+        let new = service.rewrap(old.clone(), None).expect("rewrap");
+        assert_eq!(new.kms_keys, old.kms_keys);
+        assert_eq!(new.kms_key_version, 1);
+        assert_ne!(new.nonce_b64, old.nonce_b64);
+        assert_ne!(new.ciphertext_b64, old.ciphertext_b64);
+
+        let response: DecryptResponse<DummyPayload> = service.decrypt(new).expect("decrypt");
+        assert_eq!(response.plaintext.value, "same-version");
+    }
+
+    #[test]
+    fn old_envelope_still_decrypts_after_rotation_and_rewrap() {
+        let keys = Arc::new(InMemoryKeyService::new());
+        let service = InMemoryCryptoService::with_key_service(Arc::clone(&keys));
+        let old = service.encrypt(request_for("still-here")).expect("envelope");
+        keys.rotate_key(DEFAULT_KEY_ID).expect("rotate");
+        service.rewrap(old.clone(), None).expect("rewrap");
+
+        let response: DecryptResponse<DummyPayload> = service.decrypt(old).expect("decrypt old");
+        assert_eq!(response.plaintext.value, "still-here");
+    }
+
+    #[test]
+    fn rewrap_rejects_tampered_wrapped_dek() {
+        let service = InMemoryCryptoService::new();
+        let mut envelope = service.encrypt(request_for("x")).expect("envelope");
+        let mut wrapped = STANDARD.decode(&envelope.wrapped_dek_b64).expect("base64");
+        let last = wrapped.len() - 1;
+        wrapped[last] ^= 0x01;
+        envelope.wrapped_dek_b64 = STANDARD.encode(wrapped);
+        assert!(matches!(service.rewrap(envelope, None), Err(CryptoError::Decryption(_))));
+    }
+
+    #[test]
+    fn rewrap_rejects_tampered_nonce_and_ciphertext() {
+        let service = InMemoryCryptoService::new();
+        let envelope = service.encrypt(request_for("x")).expect("envelope");
+
+        let mut bad_nonce = envelope.clone();
+        bad_nonce.nonce_b64 = flip_first_byte(&bad_nonce.nonce_b64);
+        assert!(matches!(service.rewrap(bad_nonce, None), Err(CryptoError::Decryption(_))));
+
+        let mut bad_ciphertext = envelope;
+        bad_ciphertext.ciphertext_b64 = flip_first_byte(&bad_ciphertext.ciphertext_b64);
+        assert!(matches!(
+            service.rewrap(bad_ciphertext, Some(DEFAULT_KEY_ID)),
+            Err(CryptoError::Decryption(_))
+        ));
     }
 
     #[test]
