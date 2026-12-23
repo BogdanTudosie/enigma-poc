@@ -148,6 +148,7 @@ impl From<CryptoError> for AppError {
             CryptoError::Decryption(_) => {
                 AppError::new(StatusCode::BAD_REQUEST, "envelope could not be decrypted")
             }
+            CryptoError::Kms(msg) => AppError::new(StatusCode::BAD_REQUEST, msg),
             CryptoError::Internal(_) => {
                 AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal encryption error")
             }
@@ -181,6 +182,10 @@ impl From<CryptoError> for DecryptErrorDto {
             },
             CryptoError::Encoding(msg) => DecryptErrorDto {
                 code: DecryptErrorCode::InvalidEnvelope,
+                message: msg,
+            },
+            CryptoError::Kms(msg) => DecryptErrorDto {
+                code: DecryptErrorCode::KmsFailure,
                 message: msg,
             },
             CryptoError::Decryption(_) | CryptoError::Internal(_) => DecryptErrorDto {

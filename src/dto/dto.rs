@@ -32,6 +32,7 @@ pub struct Envelope {
     pub version: u32,
     pub aead_algorithm: AeadAlgorithm,
     pub kms_keys: String,
+    pub kms_key_version: u32,
     pub key_wrap_algorithm: KeyWrapAlogithm,
     pub nonce_b64: String,
     pub ciphertext_b64: String,
